@@ -1,9 +1,16 @@
 import random, threading, time, win32api, win32gui, win32con
+from utils.window import find_game_window
 
 def find_win_pos():
-    title = win32gui.FindWindow(None, win32gui.GetWindowText(win32gui.GetForegroundWindow()))
+    title = find_game_window()
+    if not title:
+        return None, None
+
     x, y = win32gui.GetCursorPos()
-    rel_x, rel_y = win32gui.ScreenToClient(title, (x, y))
+    try:
+        rel_x, rel_y = win32gui.ScreenToClient(title, (x, y))
+    except Exception:
+        return None, None
 
     param = win32api.MAKELONG(rel_x, rel_y)
 
@@ -64,18 +71,20 @@ def leftclick(self, module, clicks_per_second, randomize, shake, blockhit, hold,
             if hold and left_button_state:
                 interval = interval_calculator(clicks_per_second, randomize, bblock)
                 title, param = find_win_pos()
-                click_mouse(title, param, button, bblock)
-                if (random.randint(1, 200) <= blockhit):  # 200 so it's not too often
-                    click_mouse(title, param, "right")
-                shake_effect(shake)
+                if title:
+                    click_mouse(title, param, button, bblock)
+                    if (random.randint(1, 200) <= blockhit):  # 200 so it's not too often
+                        click_mouse(title, param, "right")
+                    shake_effect(shake)
 
             elif not hold:
                 interval = interval_calculator(clicks_per_second, randomize, bblock)
                 title, param = find_win_pos()
-                click_mouse(title, param, button, bblock)
-                if random.randint(1, 200) <= blockhit:  # 200 so it's not too often
-                    click_mouse(title, param, "right")
-                shake_effect(shake)
+                if title:
+                    click_mouse(title, param, button, bblock)
+                    if random.randint(1, 200) <= blockhit:  # 200 so it's not too often
+                        click_mouse(title, param, "right")
+                    shake_effect(shake)
             
             time.sleep(interval) if interval is not None else time.sleep(0.1)
         else:
@@ -95,14 +104,16 @@ def rightclick(self, module, clicks_per_second, randomize, shake, hold, eat, but
             if hold and right_button_state:
                 interval = interval_calculator(clicks_per_second, randomize, eat)
                 title, param = find_win_pos()
-                click_mouse(title, param, button, eat)
-                shake_effect(shake)
+                if title:
+                    click_mouse(title, param, button, eat)
+                    shake_effect(shake)
 
             elif not hold:
                 interval = interval_calculator(clicks_per_second, randomize, eat)
                 title, param = find_win_pos()
-                click_mouse(title, param, button, eat)
-                shake_effect(shake)
+                if title:
+                    click_mouse(title, param, button, eat)
+                    shake_effect(shake)
             
             time.sleep(interval) if interval is not None else time.sleep(0.1)
         else:

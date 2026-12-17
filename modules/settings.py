@@ -2,6 +2,7 @@ from utils.hotkeys import check_special_chars
 from utils.options import get_user_path
 from utils.others import get_file_path
 from utils.others import resource
+from utils.window import is_game_window
 import threading, time, win32gui, os
 from config.setup import *
 import tkinter as tk
@@ -12,8 +13,12 @@ global_menu_var : bool
 def active_window(self, _):
     global global_window_var
     while global_window_var:
-        if self.focused_process is not None:
-            self.currently_in_foreground = "java" in self.focused_process.lower()
+        if self.focused_process is not None or getattr(self, "focused_title", None):
+            self.currently_in_foreground = is_game_window(
+                getattr(self, "focused_window", None),
+                title=getattr(self, "focused_title", None),
+                process_name=self.focused_process,
+            )
         time.sleep(0.1)
     self.currently_in_foreground = True
     

@@ -67,6 +67,8 @@ class GUI:
 
         # Set up window listener
         self.focused_process = None
+        self.focused_title = None
+        self.focused_window = None
         self.currently_in_foreground = True
         threading.Thread(target=window_listener, args=(self,), daemon=True).start()
 
