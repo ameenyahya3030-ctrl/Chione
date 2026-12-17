@@ -1,4 +1,4 @@
-import win32gui, win32process, psutil
+import win32gui, win32process, win32con, psutil
 
 # Window titles that identify a supported game client (matched case-insensitively).
 # Example: "Silent Client 1.8.9 (9501deaf)"
@@ -28,11 +28,65 @@ def get_process_name(hwnd):
         return None
 
 
+def get_foreground_window():
+    try:
+        return win32gui.GetForegroundWindow() or None
+    except Exception:
+        return None
+
+
+def get_root_window(hwnd):
+    if not hwnd:
+        return None
+    try:
+        return win32gui.GetAncestor(hwnd, win32con.GA_ROOT) or hwnd
+    except Exception:
+        return hwnd
+
+
+def is_window_visible(hwnd):
+    if not hwnd:
+        return False
+    try:
+        return bool(win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd))
+    except Exception:
+        return False
+
+
+def is_helper_window(hwnd):
+    """Reject child, hidden, owned, tool, or zero-size helper windows."""
+    if not hwnd:
+        return True
+    try:
+        if get_root_window(hwnd) != hwnd:
+            return True
+        style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if style & win32con.WS_CHILD:
+            return True
+        if ex_style & win32con.WS_EX_TOOLWINDOW:
+            return True
+        if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
+            return True
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        if right <= left or bottom <= top:
+            return True
+        return False
+    except Exception:
+        return True
+
+
 def is_game_title(title):
     if not title:
         return False
     title = title.lower()
     return any(keyword in title for keyword in GAME_TITLE_KEYWORDS)
+
+
+def is_silent_client_title(title):
+    if not title:
+        return False
+    return "silent" in title.lower()
 
 
 def is_game_process(process_name):
@@ -43,30 +97,41 @@ def is_game_process(process_name):
 
 
 def is_game_window(hwnd=None, title=None, process_name=None):
-    if title is None and hwnd:
-        title = get_window_title(hwnd)
+    if not hwnd:
+        return False
+    root = get_root_window(hwnd)
+    if not is_window_visible(root) or is_helper_window(root):
+        return False
+    if title is None:
+        title = get_window_title(root)
+    if process_name is None:
+        process_name = get_process_name(root)
     if is_game_title(title):
         return True
-    if process_name is None and hwnd:
-        process_name = get_process_name(hwnd)
     return is_game_process(process_name)
 
 
 def find_game_window():
-    """Return the HWND of a supported game window, or None if none is open."""
-    hwnd = win32gui.GetForegroundWindow()
-    if is_game_window(hwnd):
-        return hwnd
+    """Return the HWND of a visible supported game window, or None."""
+    foreground = get_foreground_window()
+    if foreground:
+        root = get_root_window(foreground)
+        if is_game_window(root):
+            return root
 
     title_matches = []
     process_matches = []
 
     def enum_callback(h, _):
-        if win32gui.IsWindowVisible(h):
-            if is_game_title(get_window_title(h)):
-                title_matches.append(h)
-            elif is_game_process(get_process_name(h)):
-                process_matches.append(h)
+        if not is_window_visible(h) or is_helper_window(h):
+            return True
+        title = get_window_title(h)
+        if not title:
+            return True
+        if is_game_title(title):
+            title_matches.append(h)
+        elif is_game_process(get_process_name(h)):
+            process_matches.append(h)
         return True
 
     try:
@@ -79,3 +144,50 @@ def find_game_window():
     if process_matches:
         return process_matches[0]
     return None
+
+
+def is_foreground_window(hwnd):
+    if not hwnd:
+        return False
+    foreground = get_foreground_window()
+    if not foreground:
+        return False
+    return get_root_window(foreground) == get_root_window(hwnd)
+
+
+def get_game_status():
+    """Return detection details for the GUI status indicator."""
+    foreground = get_foreground_window()
+    if foreground:
+        root = get_root_window(foreground)
+        if is_game_window(root):
+            title = get_window_title(root)
+            return {
+                "detected": True,
+                "focused": True,
+                "silent_client": is_silent_client_title(title),
+                "title": title,
+                "process": get_process_name(root),
+                "hwnd": root,
+            }
+
+    game_hwnd = find_game_window()
+    if game_hwnd:
+        title = get_window_title(game_hwnd)
+        return {
+            "detected": True,
+            "focused": False,
+            "silent_client": is_silent_client_title(title),
+            "title": title,
+            "process": get_process_name(game_hwnd),
+            "hwnd": game_hwnd,
+        }
+
+    return {
+        "detected": False,
+        "focused": False,
+        "silent_client": False,
+        "title": "",
+        "process": None,
+        "hwnd": None,
+    }

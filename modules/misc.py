@@ -1,5 +1,4 @@
-import threading, time, pyautogui, random, os, sys
-from utils.options import get_user_path
+import threading, time, pyautogui, random
 from utils.options import save_settings
 from utils.hotkeys import get_controls
 
@@ -18,6 +17,5 @@ def thread_antiafk(self, module, timer, randomize):
     threading.Thread(target=anti_afk, args=(self, module, timer, randomize), daemon=True).start()
 
 def selfdestruct(self, _):
-    #os.remove(get_user_path(self.json_file))
     save_settings(self, self.json_file)
     self.root.destroy()

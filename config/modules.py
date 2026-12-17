@@ -234,7 +234,7 @@ modules = {
         "checkbox_tooltip3": "Pause all modules when game menues are open.",
         "checkbox_command3": thread_menu,
         "checkbox_text4": "Only in Focus",
-        "checkbox_tooltip4": "Pause all modules when the focussed window is not Minecraft or Silent Client.",
+        "checkbox_tooltip4": "Pause all modules when the focused window is not Minecraft, LWJGL, or Silent Client.",
         "checkbox_command4": thread_window,
         "checkbox_text5": "Always on Top",
         "checkbox_tooltip5": "Keep Chione always on top.",

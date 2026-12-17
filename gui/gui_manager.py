@@ -9,6 +9,7 @@ from utils.others import get_file_path
 from utils.others import set_settings
 from utils.others import open_web
 from utils.others import resource
+from utils.window import get_game_status
 
 # Internal Imports - Configs
 from config.categories import ModuleCategory
@@ -87,6 +88,9 @@ class GUI:
         # Set default page on startup
         self.option_content(DEFAULT_PAGE)
 
+        # Start the game focus status indicator
+        self.root.after(200, self.update_status_indicator)
+
     def create_widgets(self):
         self.create_version_frame()
         self.create_menu_frame()
@@ -117,6 +121,17 @@ class GUI:
                            padx=CONTENT_PAD_X/2, 
                            pady=CONTENT_PAD_Y/2)
 
+        # Create Silent Client status label
+        self.status_label = tk.Label(version_frame,
+                                     text="Silent Client: checking...",
+                                     fg=FONT_COLOR,
+                                     font=(FONT, FONT_SIZE_CONTENT),
+                                     bg=CONTENT_COLOR)
+        self.status_label.pack(side=tk.LEFT,
+                               anchor=tk.SW,
+                               padx=CONTENT_PAD_X/2,
+                               pady=CONTENT_PAD_Y/2)
+
         # Create dev label
         dev_label = tk.Label(version_frame, 
                              text=self.dev, 
@@ -127,6 +142,33 @@ class GUI:
                        anchor=tk.SE, 
                        padx=CONTENT_PAD_X/2, 
                        pady=CONTENT_PAD_Y/2)
+
+    def update_status_indicator(self):
+        try:
+            status = get_game_status()
+            if status["detected"] and status["focused"] and status["silent_client"]:
+                text = "Silent Client: detected + focused"
+                color = GOOD_COLOR
+            elif status["detected"] and status["silent_client"]:
+                text = "Silent Client: detected (not focused)"
+                color = WARN_COLOR
+            elif status["detected"] and status["focused"]:
+                text = "Game: detected + focused"
+                color = GOOD_COLOR
+            elif status["detected"]:
+                text = "Game: detected (not focused)"
+                color = WARN_COLOR
+            else:
+                text = "Silent Client: not detected"
+                color = ERROR_COLOR
+            if hasattr(self, "status_label"):
+                self.status_label.config(text=text, fg=color)
+        except Exception:
+            pass
+        try:
+            self.root.after(400, self.update_status_indicator)
+        except tk.TclError:
+            pass
 
     def create_menu_frame(self):
         # Creating menu frame

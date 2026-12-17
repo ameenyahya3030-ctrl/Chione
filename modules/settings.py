@@ -2,7 +2,13 @@ from utils.hotkeys import check_special_chars
 from utils.options import get_user_path
 from utils.others import get_file_path
 from utils.others import resource
-from utils.window import is_game_window
+from utils.window import (
+    get_foreground_window,
+    get_process_name,
+    get_root_window,
+    get_window_title,
+    is_game_window,
+)
 import threading, time, win32gui, os
 from config.setup import *
 import tkinter as tk
@@ -13,18 +19,19 @@ global_menu_var : bool
 def active_window(self, _):
     global global_window_var
     while global_window_var:
-        if self.focused_process is not None or getattr(self, "focused_title", None):
-            self.currently_in_foreground = is_game_window(
-                getattr(self, "focused_window", None),
-                title=getattr(self, "focused_title", None),
-                process_name=self.focused_process,
-            )
-        time.sleep(0.1)
+        foreground = get_foreground_window()
+        root = get_root_window(foreground) if foreground else None
+        self.focused_window = root
+        self.focused_title = get_window_title(root) if root else None
+        self.focused_process = get_process_name(root) if root else None
+        self.currently_in_foreground = is_game_window(root) if root else False
+        time.sleep(0.05)
     self.currently_in_foreground = True
-    
+
 def thread_window(self, _, var):
     global global_window_var 
     global_window_var = var
+    self.only_in_focus = bool(var)
     threading.Thread(target=active_window, args=(self, _), daemon=True).start()
 
 def active_menu(self, _):
