@@ -53,7 +53,7 @@ def is_window_visible(hwnd):
         return False
 
 
-def is_helper_window(hwnd):
+def is_helper_window(hwnd, title=None):
     """Reject child, hidden, owned, tool, or zero-size helper windows."""
     if not hwnd:
         return True
@@ -67,7 +67,12 @@ def is_helper_window(hwnd):
         if ex_style & win32con.WS_EX_TOOLWINDOW:
             return True
         if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
-            return True
+            # A visible top-level window with a game title is the game itself,
+            # even when a client attaches it to a launcher window.
+            if title is None:
+                title = get_window_title(hwnd)
+            if not is_game_title(title):
+                return True
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         if right <= left or bottom <= top:
             return True
@@ -100,10 +105,12 @@ def is_game_window(hwnd=None, title=None, process_name=None):
     if not hwnd:
         return False
     root = get_root_window(hwnd)
-    if not is_window_visible(root) or is_helper_window(root):
+    if not is_window_visible(root):
         return False
     if title is None:
         title = get_window_title(root)
+    if is_helper_window(root, title):
+        return False
     if process_name is None:
         process_name = get_process_name(root)
     if is_game_title(title):
@@ -123,10 +130,12 @@ def find_game_window():
     process_matches = []
 
     def enum_callback(h, _):
-        if not is_window_visible(h) or is_helper_window(h):
+        if not is_window_visible(h):
             return True
         title = get_window_title(h)
         if not title:
+            return True
+        if is_helper_window(h, title):
             return True
         if is_game_title(title):
             title_matches.append(h)

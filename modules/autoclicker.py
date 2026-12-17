@@ -10,14 +10,25 @@ import win32gui
 
 from utils.window import find_game_window, is_foreground_window
 
-user32 = ctypes.windll.user32
-ULONG_PTR = ctypes.c_size_t
+user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 INPUT_MOUSE = 0
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+
+ULONG_PTR = ctypes.c_size_t
+
+# Low-level mouse hook flags and messages. They let us ignore our own
+# injected clicks when we track the physical mouse buttons.
+LLMHF_INJECTED = 0x00000001
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+WM_RBUTTONDOWN = 0x0204
+WM_RBUTTONUP = 0x0205
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -58,20 +69,244 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
 
 
+# INPUT is 40 bytes on 64-bit Windows and 28 bytes on 32-bit Windows.
+EXPECTED_INPUT_SIZE = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+INPUT_STRUCT_SIZE = ctypes.sizeof(INPUT)
+
+user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+user32.SendInput.restype = wintypes.UINT
+user32.mouse_event.argtypes = (
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ULONG_PTR,
+)
+user32.mouse_event.restype = None
+
+
+# Shared stats for the GUI status bar. All updates use the lock.
+_STATS_LOCK = threading.Lock()
+CLICK_STATS = {
+    "clicks": 0,
+    "sendinput_ok": 0,
+    "sendinput_fail": 0,
+    "mouse_event_ok": 0,
+    "mouse_event_fail": 0,
+    "message_ok": 0,
+    "last_method": "none",
+    "last_ok": None,
+    "last_error": 0,
+    "last_sendinput_error": 0,
+    "last_exception": "",
+    "active_loops": 0,
+    "state": "inactive",
+    "input_size": INPUT_STRUCT_SIZE,
+}
+
+
+def _record_sendinput(ok, error):
+    with _STATS_LOCK:
+        if ok:
+            CLICK_STATS["sendinput_ok"] += 1
+            CLICK_STATS["last_sendinput_error"] = 0
+            CLICK_STATS["last_error"] = 0
+        else:
+            CLICK_STATS["sendinput_fail"] += 1
+            CLICK_STATS["last_sendinput_error"] = error
+            CLICK_STATS["last_error"] = error
+        CLICK_STATS["last_method"] = "SendInput"
+        CLICK_STATS["last_ok"] = bool(ok)
+
+
+def _record_mouse_event(ok, error):
+    with _STATS_LOCK:
+        if ok:
+            CLICK_STATS["mouse_event_ok"] += 1
+            CLICK_STATS["last_error"] = 0
+        else:
+            CLICK_STATS["mouse_event_fail"] += 1
+            CLICK_STATS["last_error"] = error
+        CLICK_STATS["last_method"] = "mouse_event"
+        CLICK_STATS["last_ok"] = bool(ok)
+
+
+def _record_message(ok):
+    with _STATS_LOCK:
+        if ok:
+            CLICK_STATS["message_ok"] += 1
+            CLICK_STATS["last_error"] = 0
+            CLICK_STATS["last_sendinput_error"] = 0
+        CLICK_STATS["last_method"] = "message"
+        CLICK_STATS["last_ok"] = bool(ok)
+
+
+def _record_click():
+    with _STATS_LOCK:
+        CLICK_STATS["clicks"] += 1
+
+
+def _set_loop_state(state):
+    with _STATS_LOCK:
+        CLICK_STATS["state"] = state
+
+
+def _record_loop_exception(exc):
+    with _STATS_LOCK:
+        CLICK_STATS["state"] = f"loop error: {type(exc).__name__}"
+        CLICK_STATS["last_exception"] = str(exc)
+
+
+def _loop_started():
+    with _STATS_LOCK:
+        CLICK_STATS["active_loops"] += 1
+        CLICK_STATS["state"] = "starting"
+
+
+def _loop_stopped():
+    with _STATS_LOCK:
+        CLICK_STATS["active_loops"] = max(0, CLICK_STATS["active_loops"] - 1)
+        if CLICK_STATS["active_loops"] == 0:
+            CLICK_STATS["state"] = "inactive"
+
+
+def describe_click_status():
+    """Return (short text, color level) for the GUI status bar."""
+    with _STATS_LOCK:
+        stats = dict(CLICK_STATS)
+    clicks = stats["clicks"]
+    if stats["active_loops"] <= 0:
+        return f"Clicks: {clicks} | clicker off", "normal"
+
+    state = stats.get("state", "")
+    if state.startswith("loop error"):
+        return f"Clicks: {clicks} | {state}", "error"
+
+    if stats["last_ok"] is False:
+        method = stats["last_method"]
+        if method == "SendInput":
+            detail = f"SendInput err {stats['last_error']}"
+        elif method == "mouse_event":
+            detail = f"mouse err {stats['last_error']}"
+            if stats["last_sendinput_error"]:
+                detail = f"SendInput err {stats['last_sendinput_error']}, " + detail
+        else:
+            detail = "message failed"
+        return f"Clicks: {clicks} | {detail}", "error"
+
+    if state.startswith("wait:"):
+        level = "good" if (clicks > 0 and stats["last_ok"]) else "warn"
+        return f"Clicks: {clicks} | {state}", level
+
+    if stats["last_ok"]:
+        if stats["last_method"] == "mouse_event" and stats["last_sendinput_error"]:
+            detail = f"mouse OK (SendInput err {stats['last_sendinput_error']})"
+        else:
+            detail = f"{stats['last_method']} OK"
+        return f"Clicks: {clicks} | {detail}", "good"
+
+    return f"Clicks: {clicks} | {state or 'starting'}", "warn"
+
+
+# Physical mouse button state. Our synthetic mouse-up events change the
+# system key state, so GetAsyncKeyState alone cancels "Hold Leftclick".
+# A pynput low-level hook tracks only events that are not injected.
+_MOUSE_STATE_LOCK = threading.Lock()
+_MOUSE_LISTENER = None
+_PHYSICAL_BUTTONS = {"left": False, "right": False}
+
+
+def _ensure_mouse_listener():
+    global _MOUSE_LISTENER
+    if _MOUSE_LISTENER is not None:
+        return _MOUSE_LISTENER
+    with _MOUSE_STATE_LOCK:
+        if _MOUSE_LISTENER is not None:
+            return _MOUSE_LISTENER
+        listener = False
+        try:
+            _PHYSICAL_BUTTONS["left"] = bool(win32api.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+            _PHYSICAL_BUTTONS["right"] = bool(win32api.GetAsyncKeyState(VK_RBUTTON) & 0x8000)
+        except Exception:
+            pass
+        try:
+            from pynput import mouse
+
+            def win32_event_filter(msg, data):
+                # Ignore injected events (our own SendInput / mouse_event clicks).
+                if getattr(data, "flags", 0) & LLMHF_INJECTED:
+                    return True
+                if msg == WM_LBUTTONDOWN:
+                    _PHYSICAL_BUTTONS["left"] = True
+                elif msg == WM_LBUTTONUP:
+                    _PHYSICAL_BUTTONS["left"] = False
+                elif msg == WM_RBUTTONDOWN:
+                    _PHYSICAL_BUTTONS["right"] = True
+                elif msg == WM_RBUTTONUP:
+                    _PHYSICAL_BUTTONS["right"] = False
+                return True
+
+            listener = mouse.Listener(win32_event_filter=win32_event_filter)
+            listener.daemon = True
+            listener.start()
+        except Exception:
+            listener = False
+        _MOUSE_LISTENER = listener
+    return _MOUSE_LISTENER
+
+
+def is_physical_button_down(button):
+    """Return True when the user physically holds the given mouse button."""
+    listener = _ensure_mouse_listener()
+    if listener and getattr(listener, "is_alive", lambda: False)():
+        return bool(_PHYSICAL_BUTTONS.get(button, False))
+    vk = VK_RBUTTON if button == "right" else VK_LBUTTON
+    try:
+        return bool(win32api.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return False
+
+
 def _send_input_mouse(flag):
     """Send a real mouse event with SendInput, falling back to mouse_event."""
     inp = INPUT()
     inp.type = INPUT_MOUSE
-    inp.mi = MOUSEINPUT(0, 0, 0, flag, 0, 0)
-    try:
-        sent = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-    except Exception:
-        sent = 0
-    if not sent:
+    inp.u.mi = MOUSEINPUT(0, 0, 0, flag, 0, 0)
+
+    sent = 0
+    sendinput_error = 0
+    if INPUT_STRUCT_SIZE == EXPECTED_INPUT_SIZE:
+        ctypes.set_last_error(0)
         try:
-            user32.mouse_event(flag, 0, 0, 0, 0)
+            sent = int(user32.SendInput(1, ctypes.byref(inp), INPUT_STRUCT_SIZE))
         except Exception:
-            pass
+            sent = 0
+            sendinput_error = ctypes.get_last_error() or -1
+        else:
+            if not sent:
+                sendinput_error = ctypes.get_last_error() or -1
+    else:
+        sendinput_error = 87  # ERROR_INVALID_PARAMETER
+
+    if sent:
+        _record_sendinput(True, 0)
+        return True
+
+    _record_sendinput(False, sendinput_error)
+
+    ctypes.set_last_error(0)
+    mouse_error = 0
+    try:
+        user32.mouse_event(flag, 0, 0, 0, 0)
+        mouse_error = ctypes.get_last_error()
+    except Exception:
+        mouse_error = ctypes.get_last_error() or -1
+
+    if mouse_error:
+        _record_mouse_event(False, mouse_error)
+        return False
+    _record_mouse_event(True, 0)
+    return True
 
 
 def _system_mouse_button(button, down):
@@ -79,7 +314,7 @@ def _system_mouse_button(button, down):
         flag = MOUSEEVENTF_RIGHTDOWN if down else MOUSEEVENTF_RIGHTUP
     else:
         flag = MOUSEEVENTF_LEFTDOWN if down else MOUSEEVENTF_LEFTUP
-    _send_input_mouse(flag)
+    return _send_input_mouse(flag)
 
 
 def _window_message_button(target, param, button, down):
@@ -89,15 +324,24 @@ def _window_message_button(target, param, button, down):
     else:
         msg = win32con.WM_LBUTTONDOWN if down else win32con.WM_LBUTTONUP
         wparam = win32con.MK_LBUTTON if down else 0
-    win32api.SendMessage(target, msg, wparam, param)
+    try:
+        win32api.SendMessage(target, msg, wparam, param)
+        _record_message(True)
+        return True
+    except Exception:
+        _record_message(False)
+        return False
 
 
 def send_mouse_button(target, param, button, down):
     """Use SendInput for the focused game; use window messages as fallback."""
     if is_foreground_window(target):
-        _system_mouse_button(button, down)
+        ok = _system_mouse_button(button, down)
     else:
-        _window_message_button(target, param, button, down)
+        ok = _window_message_button(target, param, button, down)
+    if ok and down:
+        _record_click()
+    return ok
 
 
 def find_win_pos():
@@ -226,43 +470,61 @@ def _right_blockhit(target, param):
 
 def leftclick(self, module, clicks_per_second, randomize, shake, blockhit, hold, bblock, button):
     engine = HumanizedClickEngine()
+    button_is_down = False
+    _loop_started()
     try:
         while self.module_states.get(module):
-            left_button_state = win32api.GetAsyncKeyState(0x01) & 0x8000
-            should_click = (
-                self.currently_in_foreground
-                and not self.currently_in_menu
-                and ((hold and left_button_state) or (not hold))
-            )
-            if not should_click:
-                time.sleep(0.05)
-                continue
+            try:
+                if not self.currently_in_foreground:
+                    _set_loop_state("wait: focus")
+                    time.sleep(0.05)
+                    continue
 
-            target, param = find_win_pos()
-            if not target:
+                if self.currently_in_menu:
+                    _set_loop_state("wait: menu")
+                    time.sleep(0.05)
+                    continue
+
+                if hold and not is_physical_button_down(button):
+                    _set_loop_state("wait: hold")
+                    time.sleep(0.02)
+                    continue
+
+                target, param = find_win_pos()
+                if not target:
+                    _set_loop_state("wait: game window")
+                    time.sleep(0.1)
+                    continue
+
+                _set_loop_state("clicking")
+                hold_duration, release_delay, _ = engine.sample_click_timing(
+                    clicks_per_second, randomize, bblock
+                )
+
+                if bblock:
+                    if send_mouse_button(target, param, button, True):
+                        button_is_down = True
+                    if random.randint(1, 200) <= blockhit:
+                        _right_blockhit(target, param)
+                    shake_effect(shake)
+                    precise_wait(release_delay)
+                else:
+                    if send_mouse_button(target, param, button, True):
+                        button_is_down = True
+                    precise_wait(hold_duration)
+                    if send_mouse_button(target, param, button, False):
+                        button_is_down = False
+                    if random.randint(1, 200) <= blockhit:
+                        _right_blockhit(target, param)
+                    shake_effect(shake)
+                    precise_wait(release_delay)
+            except Exception as exc:
+                _record_loop_exception(exc)
                 time.sleep(0.1)
-                continue
-
-            hold_duration, release_delay, _ = engine.sample_click_timing(
-                clicks_per_second, randomize, bblock
-            )
-
-            if bblock:
-                send_mouse_button(target, param, button, True)
-                if random.randint(1, 200) <= blockhit:
-                    _right_blockhit(target, param)
-                shake_effect(shake)
-                precise_wait(release_delay)
-            else:
-                send_mouse_button(target, param, button, True)
-                precise_wait(hold_duration)
-                send_mouse_button(target, param, button, False)
-                if random.randint(1, 200) <= blockhit:
-                    _right_blockhit(target, param)
-                shake_effect(shake)
-                precise_wait(release_delay)
     finally:
-        _system_mouse_button(button, False)
+        if button_is_down:
+            _system_mouse_button(button, False)
+        _loop_stopped()
 
 
 def thread_lclick(self, module, slider, randomize, shake, blockhit, hold, bblock, button="left"):
@@ -275,39 +537,57 @@ def thread_lclick(self, module, slider, randomize, shake, blockhit, hold, bblock
 
 def rightclick(self, module, clicks_per_second, randomize, shake, hold, eat, button):
     engine = HumanizedClickEngine()
+    button_is_down = False
+    _loop_started()
     try:
         while self.module_states.get(module):
-            right_button_state = win32api.GetAsyncKeyState(0x02) & 0x8000
-            should_click = (
-                self.currently_in_foreground
-                and not self.currently_in_menu
-                and ((hold and right_button_state) or (not hold))
-            )
-            if not should_click:
-                time.sleep(0.05)
-                continue
+            try:
+                if not self.currently_in_foreground:
+                    _set_loop_state("wait: focus")
+                    time.sleep(0.05)
+                    continue
 
-            target, param = find_win_pos()
-            if not target:
+                if self.currently_in_menu:
+                    _set_loop_state("wait: menu")
+                    time.sleep(0.05)
+                    continue
+
+                if hold and not is_physical_button_down(button):
+                    _set_loop_state("wait: hold")
+                    time.sleep(0.02)
+                    continue
+
+                target, param = find_win_pos()
+                if not target:
+                    _set_loop_state("wait: game window")
+                    time.sleep(0.1)
+                    continue
+
+                _set_loop_state("clicking")
+                hold_duration, release_delay, _ = engine.sample_click_timing(
+                    clicks_per_second, randomize, eat
+                )
+
+                if eat:
+                    if send_mouse_button(target, param, button, True):
+                        button_is_down = True
+                    shake_effect(shake)
+                    precise_wait(release_delay)
+                else:
+                    if send_mouse_button(target, param, button, True):
+                        button_is_down = True
+                    precise_wait(hold_duration)
+                    if send_mouse_button(target, param, button, False):
+                        button_is_down = False
+                    shake_effect(shake)
+                    precise_wait(release_delay)
+            except Exception as exc:
+                _record_loop_exception(exc)
                 time.sleep(0.1)
-                continue
-
-            hold_duration, release_delay, _ = engine.sample_click_timing(
-                clicks_per_second, randomize, eat
-            )
-
-            if eat:
-                send_mouse_button(target, param, button, True)
-                shake_effect(shake)
-                precise_wait(release_delay)
-            else:
-                send_mouse_button(target, param, button, True)
-                precise_wait(hold_duration)
-                send_mouse_button(target, param, button, False)
-                shake_effect(shake)
-                precise_wait(release_delay)
     finally:
-        _system_mouse_button(button, False)
+        if button_is_down:
+            _system_mouse_button(button, False)
+        _loop_stopped()
 
 
 def thread_rclick(self, module, slider, randomize, shake, hold, eat, button="right"):

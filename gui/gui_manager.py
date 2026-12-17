@@ -10,6 +10,7 @@ from utils.others import set_settings
 from utils.others import open_web
 from utils.others import resource
 from utils.window import get_game_status
+from modules.autoclicker import describe_click_status
 
 # Internal Imports - Configs
 from config.categories import ModuleCategory
@@ -132,6 +133,17 @@ class GUI:
                                padx=CONTENT_PAD_X/2,
                                pady=CONTENT_PAD_Y/2)
 
+        # Create click counter / last send error label
+        self.click_status_label = tk.Label(version_frame,
+                                         text="Clicks: 0 | clicker off",
+                                         fg=FONT_COLOR,
+                                         font=(FONT, FONT_SIZE_CONTENT),
+                                         bg=CONTENT_COLOR)
+        self.click_status_label.pack(side=tk.LEFT,
+                                     anchor=tk.SW,
+                                     padx=CONTENT_PAD_X/2,
+                                     pady=CONTENT_PAD_Y/2)
+
         # Create dev label
         dev_label = tk.Label(version_frame, 
                              text=self.dev, 
@@ -163,6 +175,17 @@ class GUI:
                 color = ERROR_COLOR
             if hasattr(self, "status_label"):
                 self.status_label.config(text=text, fg=color)
+        except Exception:
+            pass
+        try:
+            click_text, click_level = describe_click_status()
+            click_color = {
+                "good": GOOD_COLOR,
+                "warn": WARN_COLOR,
+                "error": ERROR_COLOR,
+            }.get(click_level, FONT_COLOR)
+            if hasattr(self, "click_status_label"):
+                self.click_status_label.config(text=click_text, fg=click_color)
         except Exception:
             pass
         try:
