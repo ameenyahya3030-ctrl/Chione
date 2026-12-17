@@ -1,5 +1,5 @@
 # Internal Imports - Utils
-from utils.hotkeys import set_hotkey, on_key_press
+from utils.hotkeys import set_hotkey, on_key_press, on_key_release
 from utils.listeners import window_listener
 from utils.options import load_settings
 from utils.options import save_settings
@@ -10,7 +10,7 @@ from utils.others import set_settings
 from utils.others import open_web
 from utils.others import resource
 from utils.window import get_game_status
-from modules.autoclicker import describe_click_status
+from modules.autoclicker import describe_click_status, shutdown_clickers
 
 # Internal Imports - Configs
 from config.categories import ModuleCategory
@@ -25,6 +25,8 @@ from gui.gui_tooltip import ToolTip
 from pynput import keyboard
 
 # Standard Library Imports
+import queue
+import time
 import tkinter as tk
 import threading
 
@@ -43,6 +45,10 @@ class GUI:
         self.hotkeys_enabled = True
         self.tooltips_enabled = True
         self.module_states = {module: False for module in self.modules}
+        self.current_option = DEFAULT_PAGE
+        self._hotkey_queue = queue.Queue()
+        self._keys_down = set()
+        self._retoggle_pending = {}
 
         # Declare json file path for saving and loading setting
         self.json_file = resource(get_file_path("options.json"))
@@ -64,7 +70,10 @@ class GUI:
         self.load = tk.PhotoImage(file=resource(get_file_path("load.png")))
 
         # Set up keyboard listener
-        self.listener = keyboard.Listener(on_press=lambda key: on_key_press(self, key))
+        self.listener = keyboard.Listener(
+            on_press=lambda key: on_key_press(self, key),
+            on_release=lambda key: on_key_release(self, key),
+        )
         self.listener.start()
 
         # Set up window listener
@@ -89,8 +98,9 @@ class GUI:
         # Set default page on startup
         self.option_content(DEFAULT_PAGE)
 
-        # Start the game focus status indicator
+        # Start the game focus status indicator and hotkey processor
         self.root.after(200, self.update_status_indicator)
+        self.root.after(50, self.process_hotkeys)
 
     def create_widgets(self):
         self.create_version_frame()
@@ -135,7 +145,7 @@ class GUI:
 
         # Create click counter / last send error label
         self.click_status_label = tk.Label(version_frame,
-                                         text="Clicks: 0 | clicker off",
+                                         text="L:0 R:0 | clicker off",
                                          fg=FONT_COLOR,
                                          font=(FONT, FONT_SIZE_CONTENT),
                                          bg=CONTENT_COLOR)
@@ -243,10 +253,47 @@ class GUI:
                                 fill=tk.BOTH, 
                                 expand=True)
 
-    def option_content(self, option):
+    def process_hotkeys(self):
+        try:
+            while True:
+                module = self._hotkey_queue.get_nowait()
+                if getattr(self, "hotkeys_enabled", True) and module in self.modules:
+                    toggle_and_execute(self, module)
+        except queue.Empty:
+            pass
+        except Exception as exc:
+            print(f"Hotkey error: {exc}")
+        try:
+            self.root.after(50, self.process_hotkeys)
+        except tk.TclError:
+            pass
+
+    def shutdown_modules(self):
+        for module in list(self.module_states):
+            self.module_states[module] = False
+        try:
+            time.sleep(0.12)
+        except Exception:
+            pass
+        try:
+            shutdown_clickers()
+        except Exception:
+            pass
+        listener = getattr(self, "listener", None)
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception:
+                pass
+
+    def refresh_current_page(self):
+        self.option_content(getattr(self, "current_option", DEFAULT_PAGE), store_current=False)
+
+    def option_content(self, option, store_current=True):
         # Reset button colors and content frame
         self.reset_button_colors()
-        self.reset_content_frame()
+        self.reset_content_frame(store=store_current)
+        self.current_option = option
 
         # Change button color
         for button in self.option_buttons:
@@ -273,17 +320,18 @@ class GUI:
         for button in self.option_buttons:
             button.config(bg=MENU_COLOR)
 
-    def reset_content_frame(self):
+    def reset_content_frame(self, store=True):
         # Reset content frame and save values
         for widget in self.content_frame.winfo_children():
-            for child_widget in widget.winfo_children():
-                if isinstance(child_widget, tk.Label):
-                    module_name = child_widget['text']
-                    self.store_values(module_name, self.sliders, (int, float), tk.Scale)
-                    self.store_values(module_name, self.checkboxs, bool, tk.BooleanVar)
-                    self.store_values(module_name, self.dropdowns, str, Dropdown)
-                    self.store_values(module_name, self.buttons, str, tk.Button)
-                    
+            if store:
+                for child_widget in widget.winfo_children():
+                    if isinstance(child_widget, tk.Label):
+                        module_name = child_widget['text']
+                        self.store_values(module_name, self.sliders, (int, float), tk.Scale)
+                        self.store_values(module_name, self.checkboxs, bool, tk.BooleanVar)
+                        self.store_values(module_name, self.dropdowns, str, Dropdown)
+                        self.store_values(module_name, self.buttons, str, tk.Button)
+
             widget.destroy()
 
     def store_values(self, module_name, objects, data_type, obj_type):
@@ -295,15 +343,26 @@ class GUI:
             if obj_name not in objects:
                 break
 
-            if isinstance(objects[obj_name], data_type):
-                objects[obj_name] # If already a value, do nothing
-            else: # Override object with value of object
-                if obj_type == tk.Scale or obj_type == tk.BooleanVar:
-                    objects[obj_name] = objects[obj_name].get()
-                elif obj_type == tk.Button:
-                    objects[obj_name] = objects[obj_name].cget("text")
-                elif obj_type == Dropdown:
-                    objects[obj_name] = objects[obj_name].selected_option.get()
+            obj = objects[obj_name]
+            if isinstance(obj, data_type):
+                pass  # If already a value, do nothing
+            elif obj_type == tk.Scale or obj_type == tk.BooleanVar:
+                if hasattr(obj, "get"):
+                    try:
+                        objects[obj_name] = obj.get()
+                    except Exception:
+                        pass
+            elif obj_type == tk.Button:
+                if hasattr(obj, "cget"):
+                    try:
+                        objects[obj_name] = obj.cget("text")
+                    except Exception:
+                        pass
+            elif obj_type == Dropdown:
+                try:
+                    objects[obj_name] = obj.selected_option.get()
+                except Exception:
+                    pass
             index += 1
 
     def create_widgets_for_modules(self, modules):
@@ -421,10 +480,16 @@ class GUI:
            
     def get_slider_value(self, module, x):
         name = f"{module}_{x}"
-        if isinstance(self.sliders[name], tk.Scale):
-            return self.sliders[name].get()
-        else:
-            return self.sliders[name]
+        value = self.sliders.get(name)
+        if isinstance(value, tk.Scale):
+            try:
+                return value.get()
+            except Exception:
+                value = None
+        if isinstance(value, (int, float)):
+            return value
+        module_info = self.modules.get(module, {})
+        return module_info.get(f"slider_default{x+1}", module_info.get(f"slider_min{x+1}", 0))
 
     def create_check_box(self, parent, module):
         module_name = self.modules.get(module)
@@ -488,10 +553,13 @@ class GUI:
 
     def get_checkbox_value(self, module, x):
         name = f"{module}_{x}"
-        if isinstance(self.checkboxs[name], tk.BooleanVar):
-            return self.checkboxs[name].get()
-        else:
-            return self.checkboxs[name]
+        value = self.checkboxs.get(name)
+        if isinstance(value, tk.BooleanVar):
+            try:
+                return bool(value.get())
+            except Exception:
+                return False
+        return bool(value)
     
     def create_dropdown(self, parent, module):
         module_name = self.modules.get(module)
@@ -535,7 +603,17 @@ class GUI:
                 self.dropdowns[name] = dropdown
 
     def get_dropdown_value(self, module, x):
-        return self.dropdowns[f"{module}_{x}"].selected_option.get()
+        name = f"{module}_{x}"
+        value = self.dropdowns.get(name)
+        if isinstance(value, Dropdown):
+            try:
+                return value.selected_option.get()
+            except Exception:
+                value = None
+        if isinstance(value, str):
+            return value
+        values = self.modules.get(module, {}).get(f"dropdown_values{x+1}") or []
+        return values[0] if values else ""
 
     def create_button(self, parent, module):
         # TODO: Refactor this function

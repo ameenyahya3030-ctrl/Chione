@@ -31,8 +31,15 @@ class ToolTip(object):
             self.widget.after_cancel(id)
 
     def showtip(self, event=None):
+        if not self.text:
+            return
         x = y = 0
-        x, y, _, _ = self.widget.bbox("insert")
+        try:
+            bbox = self.widget.bbox("insert")
+        except Exception:
+            bbox = None
+        if bbox:
+            x, y, _, _ = bbox
         x += self.widget.winfo_rootx() - WRAP_LENGTH
         y += self.widget.winfo_rooty()
         self.tw = tk.Toplevel(self.widget)
